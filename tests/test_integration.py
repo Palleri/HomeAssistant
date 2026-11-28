@@ -1,12 +1,12 @@
 """Box Zones inside a real Home Assistant."""
 
 from homeassistant import config_entries
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 import pytest
 
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, mock_restore_cache
 
 from custom_components.box_zones.config_flow import tracker_subentry
 from custom_components.box_zones.const import CONF_TRACKERS, DOMAIN
@@ -100,9 +100,72 @@ async def test_unavailable_source(hass: HomeAssistant) -> None:
     car_at(hass, 1, 1)
     await hass.async_block_till_done()
     assert hass.states.get(OURS).state == "not_home"
+    # Once the car has had a position, it keeps its last known one (see below).
     hass.states.async_set(CAR, "unavailable", {})
     await hass.async_block_till_done()
-    assert hass.states.get(OURS).state == "unavailable"
+    assert hass.states.get(OURS).state == "not_home"
+    assert hass.states.get(OURS).attributes["last_known_position"] is True
+
+
+async def parked_in_box(hass: HomeAssistant, hass_ws_client) -> MockConfigEntry:
+    car_at(hass, 52.5163, 13.3777)
+    entry = await setup(hass)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "box_zones/save_zone", "zone": BOX})
+    assert (await client.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert hass.states.get(OURS).state == "Parking"
+    assert hass.states.get(OURS).attributes["last_known_position"] is False
+    return entry
+
+
+# A sleeping Tesla stops reporting its position: HA's Tesla integrations turn the
+# tracker unavailable, others keep not_home without latitude/longitude.
+ASLEEP = {
+    "unavailable": ("unavailable", {}),
+    "unknown": ("unknown", {"friendly_name": "Car"}),
+    # What a sleeping Tesla (Tesla Fleet, HA 2026.10+) really shows.
+    "tesla_asleep": ("unknown", {"tracking_type": "position", "in_zones": [], "source_type": "gps",
+                                 "friendly_name": "Voidex Location"}),
+    "no_coordinates": ("not_home", {"friendly_name": "Car"}),
+    "null_coordinates": ("not_home", {"friendly_name": "Car", "latitude": None, "longitude": None}),
+}
+
+
+@pytest.mark.parametrize("asleep", ASLEEP)
+async def test_last_known_position_while_asleep(hass: HomeAssistant, hass_ws_client, asleep) -> None:
+    await parked_in_box(hass, hass_ws_client)
+    hass.states.async_set(CAR, *ASLEEP[asleep])
+    await hass.async_block_till_done()
+    state = hass.states.get(OURS)
+    assert state.state == "Parking"  # not Away
+    assert state.attributes["latitude"] == 52.5163
+    assert state.attributes["last_known_position"] is True
+    # It wakes up somewhere else.
+    car_at(hass, *HOME)
+    await hass.async_block_till_done()
+    assert hass.states.get(OURS).state == "home"
+    assert hass.states.get(OURS).attributes["last_known_position"] is False
+
+
+async def test_last_known_position_survives_a_restart(hass: HomeAssistant, hass_storage) -> None:
+    """Home Assistant restarts while the car sleeps: the position comes back from our last state."""
+    mock_restore_cache(hass, [State(OURS, "Parking", {"latitude": 52.5163, "longitude": 13.3777,
+                                                      "gps_accuracy": 5, "last_known_position": False})])
+    hass.states.async_set(CAR, "unavailable", {})
+    hass_storage["box_zones.zones"] = {"version": 1, "key": "box_zones.zones",
+                                       "data": {"zones": [{**BOX, "id": "parking"}]}}
+    await setup(hass)
+    state = hass.states.get(OURS)
+    assert state.state == "Parking"
+    assert state.attributes["last_known_position"] is True
+
+
+async def test_no_last_known_position_before_the_first_one(hass: HomeAssistant) -> None:
+    hass.states.async_set(CAR, "not_home", {"friendly_name": "Car"})
+    await setup(hass)
+    assert hass.states.get(OURS).state == "not_home"  # passed through, as before
+    assert hass.states.get(OURS).attributes["last_known_position"] is False
 
 
 async def test_tracker_without_gps_passes_through(hass: HomeAssistant) -> None:

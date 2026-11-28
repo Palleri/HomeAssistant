@@ -78,6 +78,11 @@ To trigger when the car leaves, use `from: Parking` instead.
   and a normal round zone (the same rule Home Assistant uses for zones). A
   "Driveway" box inside your Home zone shows "Driveway"; a big
   "Neighbourhood" box around your home shows "Home" when you're home.
+- **Sleeping car:** when a tracker stops reporting its position (a parked
+  Tesla asleep turns unavailable or loses its latitude/longitude), the Box
+  Zones entity keeps the last known position, so the car stays in its box
+  instead of turning Away. It keeps it across restarts too. The attribute
+  `last_known_position` is `true` while it does.
 - **Zone conditions keep working:** "car is in Home" is still true while the
   car is in a box inside your Home zone.
 - **Duplicate:** open a box and press **Duplicate** to get a copy of the same
