@@ -8,6 +8,10 @@ the smaller one wins, the same rule Home Assistant uses between round zones.
 On Home Assistant 2026.10 and newer this uses in_zones: the entity lists the
 box entities (sensor.box_zones_*) and round zones it is in, and Home Assistant
 picks the state. Older versions get the name through location_name.
+
+When the tracker stops reporting a position (a sleeping car turns unavailable,
+unknown, or loses its latitude/longitude) the entity keeps using the last
+known position, also across a restart, and says so in last_known_position.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import BoxZonesConfigEntry
 from .config_flow import followed
@@ -52,6 +57,7 @@ ATTR_SOURCE = "source_entity"
 ATTR_BOX = "box_zone"
 ATTR_BOX_ID = "box_zone_id"
 ATTR_IN_ZONES = "in_zones"
+ATTR_LAST_KNOWN = "last_known_position"
 
 # Home Assistant 2026.10 replaced location_name with in_zones.
 SUPPORTS_IN_ZONES = hasattr(TrackerEntity, "in_zones")
@@ -96,7 +102,7 @@ def _coordinate(value: Any) -> float | None:
 ACCURACY_ATTRIBUTES = ("gps_accuracy", "accuracy", "horizontal_accuracy")
 
 
-class BoxZonesTracker(TrackerEntity):
+class BoxZonesTracker(TrackerEntity, RestoreEntity):
     """Follows one tracker and adds the boxes on top of Home Assistant's zones."""
 
     _attr_should_poll = False
@@ -113,6 +119,10 @@ class BoxZonesTracker(TrackerEntity):
         self._attr_name = f"{source} (Box Zones)"
         self._box: dict[str, Any] | None = None
         self._warned_no_position = False
+        # The source's last usable (lat, lon, accuracy), and whether we are using it now.
+        self._last_position: tuple[float, float, float] | None = None
+        self._last_known = False
+        self._display_name = source
 
     @property
     def force_update(self) -> bool:
@@ -125,6 +135,8 @@ class BoxZonesTracker(TrackerEntity):
         for signal in (SIGNAL_ZONES_UPDATED, SIGNAL_BOX_ENTITIES_UPDATED):
             self.async_on_remove(async_dispatcher_connect(self.hass, signal, self._async_zones_changed))
         self.async_on_remove(self._forget_position)
+        if (last := await self.async_get_last_state()) is not None:
+            self._last_position = _position(last)
         self._update(self.hass.states.get(self._source))
 
     @callback
@@ -153,31 +165,32 @@ class BoxZonesTracker(TrackerEntity):
         self._box = None
         self._attr_in_zones = None
         self._attr_location_name = None
-        if state is None or state.state == STATE_UNAVAILABLE:
-            self._attr_available = False
+        reporting = state is not None and state.state != STATE_UNAVAILABLE
+        if reporting:
+            friendly = state.attributes.get(ATTR_FRIENDLY_NAME)
+            self._display_name = friendly or self._source
+            self._attr_name = f"{self._display_name} (Box Zones)"
+            if friendly:
+                self._name_subentry(friendly)
+        fresh = _position(state) if reporting else None
+        if fresh is not None:
+            self._last_position = fresh
+            self._warned_no_position = False
+        # No position now (a sleeping car): keep using the last known one.
+        position = fresh or self._last_position
+        self._last_known = fresh is None and position is not None
+        if position is None:
             self._attr_latitude = self._attr_longitude = None
             self._set_position(None)
+            self._attr_available = reporting
+            if reporting:
+                self._pass_through(state)
             return
         self._attr_available = True
-        friendly = state.attributes.get(ATTR_FRIENDLY_NAME)
-        self._attr_name = f"{friendly or self._source} (Box Zones)"
-        if friendly:
-            self._name_subentry(friendly)
-        lat = _coordinate(state.attributes.get(ATTR_LATITUDE))
-        lon = _coordinate(state.attributes.get(ATTR_LONGITUDE))
-        accuracy = next(
-            (a for key in ACCURACY_ATTRIBUTES if (a := _coordinate(state.attributes.get(key))) is not None),
-            None,
-        )
-        accuracy = accuracy if accuracy is not None and accuracy >= 0 else 0
+        lat, lon, accuracy = position
         self._attr_location_accuracy = accuracy
         self._attr_latitude, self._attr_longitude = lat, lon
-        if lat is None or lon is None:
-            self._set_position(None)
-            self._pass_through(state)
-            return
-        self._warned_no_position = False
-        self._set_position((friendly or self._source, lat, lon))
+        self._set_position((self._display_name, lat, lon))
 
         boxes = find_zones(self._store.zones, lat, lon)
         if not boxes:
@@ -233,4 +246,20 @@ class BoxZonesTracker(TrackerEntity):
             ATTR_SOURCE: self._source,
             ATTR_BOX: self._box["name"] if self._box else None,
             ATTR_BOX_ID: self._box["id"] if self._box else None,
+            ATTR_LAST_KNOWN: self._last_known,
         }
+
+
+def _position(state: State | None) -> tuple[float, float, float] | None:
+    """(lat, lon, accuracy) from a tracker state, or None without a usable position."""
+    if state is None:
+        return None
+    lat = _coordinate(state.attributes.get(ATTR_LATITUDE))
+    lon = _coordinate(state.attributes.get(ATTR_LONGITUDE))
+    if lat is None or lon is None:
+        return None
+    accuracy = next(
+        (a for key in ACCURACY_ATTRIBUTES if (a := _coordinate(state.attributes.get(key))) is not None),
+        None,
+    )
+    return lat, lon, accuracy if accuracy is not None and accuracy >= 0 else 0

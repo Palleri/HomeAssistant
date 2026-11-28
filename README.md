@@ -49,6 +49,7 @@ HA **Zone** trigger ignores boxes — use State.
 
 - Overlap: smallest area wins (boxes + round zones). Zone conditions still work.
 - Boxes may share a name.
+- Sleeping car (tracker `unavailable`/`unknown`/no lat-lon): keeps the last known position, also across restarts; attr `last_known_position: true`.
 - Storage: `/config/.storage/box_zones.zones`, in backups. Downgrade to 0.3.x after 0.4 refuses to load.
 - After update: reload page.
 - Map: OpenStreetMap / Esri satellite. Admins only.
