@@ -8,6 +8,10 @@ the smaller one wins, the same rule Home Assistant uses between round zones.
 On Home Assistant 2026.10 and newer this uses in_zones: the entity lists the
 box entities (sensor.box_zones_*) and round zones it is in, and Home Assistant
 picks the state. Older versions get the name through location_name.
+
+While the followed tracker drops out (unavailable or unknown, for example a
+sleeping car) the entity keeps its last position, so it still shows the last
+box; the last_known attribute is then true. The position survives a restart.
 """
 
 from __future__ import annotations
@@ -25,12 +29,14 @@ from homeassistant.const import (
     STATE_HOME,
     STATE_NOT_HOME,
     STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import BoxZonesConfigEntry
 from .config_flow import followed
@@ -52,6 +58,7 @@ ATTR_SOURCE = "source_entity"
 ATTR_BOX = "box_zone"
 ATTR_BOX_ID = "box_zone_id"
 ATTR_IN_ZONES = "in_zones"
+ATTR_LAST_KNOWN = "last_known"
 
 # Home Assistant 2026.10 replaced location_name with in_zones.
 SUPPORTS_IN_ZONES = hasattr(TrackerEntity, "in_zones")
@@ -96,7 +103,7 @@ def _coordinate(value: Any) -> float | None:
 ACCURACY_ATTRIBUTES = ("gps_accuracy", "accuracy", "horizontal_accuracy")
 
 
-class BoxZonesTracker(TrackerEntity):
+class BoxZonesTracker(TrackerEntity, RestoreEntity):
     """Follows one tracker and adds the boxes on top of Home Assistant's zones."""
 
     _attr_should_poll = False
@@ -113,6 +120,10 @@ class BoxZonesTracker(TrackerEntity):
         self._attr_name = f"{source} (Box Zones)"
         self._box: dict[str, Any] | None = None
         self._warned_no_position = False
+        # (latitude, longitude, accuracy) of the last usable position, kept while the tracker drops out.
+        self._last_position: tuple[float, float, float] | None = None
+        self._last_known = False
+        self._friendly: str | None = None
 
     @property
     def force_update(self) -> bool:
@@ -125,6 +136,12 @@ class BoxZonesTracker(TrackerEntity):
         for signal in (SIGNAL_ZONES_UPDATED, SIGNAL_BOX_ENTITIES_UPDATED):
             self.async_on_remove(async_dispatcher_connect(self.hass, signal, self._async_zones_changed))
         self.async_on_remove(self._forget_position)
+        if (last := await self.async_get_last_state()) is not None:
+            lat = _coordinate(last.attributes.get(ATTR_LATITUDE))
+            lon = _coordinate(last.attributes.get(ATTR_LONGITUDE))
+            if lat is not None and lon is not None:
+                accuracy = _coordinate(last.attributes.get("gps_accuracy"))
+                self._last_position = (lat, lon, accuracy if accuracy is not None and accuracy >= 0 else 0)
         self._update(self.hass.states.get(self._source))
 
     @callback
@@ -153,16 +170,21 @@ class BoxZonesTracker(TrackerEntity):
         self._box = None
         self._attr_in_zones = None
         self._attr_location_name = None
+        self._last_known = False
+        friendly = state.attributes.get(ATTR_FRIENDLY_NAME) if state is not None else None
+        if friendly:
+            self._friendly = friendly
+            self._attr_name = f"{friendly} (Box Zones)"
+            self._name_subentry(friendly)
         if state is None or state.state == STATE_UNAVAILABLE:
+            if self._last_position is not None:
+                self._at(*self._last_position)
+                return
             self._attr_available = False
             self._attr_latitude = self._attr_longitude = None
             self._set_position(None)
             return
         self._attr_available = True
-        friendly = state.attributes.get(ATTR_FRIENDLY_NAME)
-        self._attr_name = f"{friendly or self._source} (Box Zones)"
-        if friendly:
-            self._name_subentry(friendly)
         lat = _coordinate(state.attributes.get(ATTR_LATITUDE))
         lon = _coordinate(state.attributes.get(ATTR_LONGITUDE))
         accuracy = next(
@@ -173,12 +195,29 @@ class BoxZonesTracker(TrackerEntity):
         self._attr_location_accuracy = accuracy
         self._attr_latitude, self._attr_longitude = lat, lon
         if lat is None or lon is None:
+            if state.state == STATE_UNKNOWN and self._last_position is not None:
+                self._at(*self._last_position)
+                return
             self._set_position(None)
             self._pass_through(state)
             return
         self._warned_no_position = False
-        self._set_position((friendly or self._source, lat, lon))
+        self._last_position = (lat, lon, accuracy)
+        self._locate(lat, lon, accuracy)
 
+    @callback
+    def _at(self, lat: float, lon: float, accuracy: float) -> None:
+        """The tracker dropped out: stay at its last position."""
+        self._attr_available = True
+        self._last_known = True
+        self._attr_latitude, self._attr_longitude = lat, lon
+        self._attr_location_accuracy = accuracy
+        self._locate(lat, lon, accuracy)
+
+    @callback
+    def _locate(self, lat: float, lon: float, accuracy: float) -> None:
+        """Pick the box (or leave the round zones to Home Assistant) for this position."""
+        self._set_position((self._friendly or self._source, lat, lon))
         boxes = find_zones(self._store.zones, lat, lon)
         if not boxes:
             return  # Home Assistant picks home / not_home / a round zone from the position
@@ -233,4 +272,5 @@ class BoxZonesTracker(TrackerEntity):
             ATTR_SOURCE: self._source,
             ATTR_BOX: self._box["name"] if self._box else None,
             ATTR_BOX_ID: self._box["id"] if self._box else None,
+            ATTR_LAST_KNOWN: self._last_known,
         }

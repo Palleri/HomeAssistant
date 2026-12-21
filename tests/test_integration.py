@@ -102,7 +102,9 @@ async def test_unavailable_source(hass: HomeAssistant) -> None:
     assert hass.states.get(OURS).state == "not_home"
     hass.states.async_set(CAR, "unavailable", {})
     await hass.async_block_till_done()
-    assert hass.states.get(OURS).state == "unavailable"
+    state = hass.states.get(OURS)
+    assert state.state == "not_home"  # kept at its last position
+    assert state.attributes["last_known"] is True
 
 
 async def test_tracker_without_gps_passes_through(hass: HomeAssistant) -> None:
@@ -334,3 +336,56 @@ async def test_zone_condition_still_sees_home_inside_a_box(hass: HomeAssistant, 
     )
     check = await condition.async_from_config(hass, config)
     assert check(hass)
+
+
+async def test_keeps_the_last_box_while_the_tracker_drops_out(hass: HomeAssistant, hass_ws_client) -> None:
+    """A sleeping car's tracker goes unavailable or unknown: the entity keeps the last box it saw."""
+    car_at(hass, 52.5163, 13.3777)
+    await setup(hass)
+    client = await hass_ws_client(hass)
+    await add_box(hass, client)
+    assert hass.states.get(OURS).state == "Parking"
+    assert hass.states.get(OURS).attributes["last_known"] is False
+
+    for dropout in ("unavailable", "unknown"):
+        hass.states.async_set(CAR, dropout, {"friendly_name": "Car"})
+        await hass.async_block_till_done()
+        state = hass.states.get(OURS)
+        assert state.state == "Parking", dropout
+        assert state.attributes["last_known"] is True
+        assert state.attributes["latitude"] == 52.5163
+        assert hass.states.get(BOX_SENSOR).state == "1"
+
+    hass.states.async_remove(CAR)
+    await hass.async_block_till_done()
+    assert hass.states.get(OURS).state == "Parking"
+
+    # The car wakes up somewhere else: the live position wins again.
+    car_at(hass, *HOME)
+    await hass.async_block_till_done()
+    state = hass.states.get(OURS)
+    assert state.state == "home"
+    assert state.attributes["last_known"] is False
+    assert hass.states.get(BOX_SENSOR).state == "0"
+
+
+async def test_dropout_before_any_position_is_unavailable(hass: HomeAssistant) -> None:
+    hass.states.async_set(CAR, "unavailable", {"friendly_name": "Car"})
+    await setup(hass)
+    assert hass.states.get(OURS).state == "unavailable"
+
+
+async def test_last_box_survives_a_restart(hass: HomeAssistant, hass_ws_client) -> None:
+    """The last position is restored, so the box is known while the car sleeps after a restart."""
+    from homeassistant.core import State
+    from pytest_homeassistant_custom_component.common import mock_restore_cache
+
+    mock_restore_cache(hass, [State(OURS, "Parking", {"latitude": 52.5163, "longitude": 13.3777,
+                                                      "gps_accuracy": 5})])
+    hass.states.async_set(CAR, "unavailable", {"friendly_name": "Car"})
+    await setup(hass)
+    client = await hass_ws_client(hass)
+    await add_box(hass, client)
+    state = hass.states.get(OURS)
+    assert state.state == "Parking"
+    assert state.attributes["last_known"] is True
