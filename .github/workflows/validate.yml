@@ -39,6 +39,8 @@ jobs:
         with:
           node-version: "22"
       - run: pip install -r requirements_test.txt
+      - name: Hold the packages Home Assistant pins (pip can pick newer ones it can't run with)
+        run: pip install -c "$(python -c 'import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), "package_constraints.txt"))')" habluetooth
       - name: Install the frontend that matches the installed Home Assistant
         run: pip install "$(python scripts/frontend_requirement.py)"
       - run: pytest -q
